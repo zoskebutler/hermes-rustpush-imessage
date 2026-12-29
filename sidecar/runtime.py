@@ -473,6 +473,31 @@ class RustPushRuntime:
             return False
         return normalized.lower() in {handle.lower() for handle in self.own_handles}
 
+    @staticmethod
+    def _existing_direct_chat(
+        conversations: Dict[str, Any], participants: list[str], group_name: Any, sender_guid: Any
+    ) -> Optional[str]:
+        """Return the known one-to-one chat with this person, if there is one.
+
+        Apple's sender GUID identifies a group, but one person's direct messages
+        can arrive with a different GUID, which used to split them into a second
+        chat. If earlier splits left several records, keep the most recent one.
+        """
+        if len(participants) != 1 or group_name:
+            return None
+        matches = []
+        for existing_id, record in conversations.items():
+            if not isinstance(record, dict) or record.get("is_sms"):
+                continue
+            if len(record.get("participants") or []) != 1 or record.get("group_name"):
+                # The GUID belongs to a known group, so this is not a direct message.
+                if sender_guid and record.get("sender_guid") == sender_guid:
+                    return None
+                continue
+            if record["participants"] == participants:
+                matches.append((int(record.get("updated_ms") or 0), existing_id))
+        return max(matches)[1] if matches else None
+
     async def _register_message_conversation(self, msg: Any) -> tuple[str, Dict[str, Any]]:
         sender = getattr(msg, "sender", None)
         raw_participants = getattr(msg, "participants", []) or []
@@ -493,7 +518,12 @@ class RustPushRuntime:
         async with self._transport_lock:
             conversations = self.transport["conversations"]
             chat_id = proposed
-            if sender_guid:
+            direct_id = None
+            if raw_participants and not is_sms:
+                direct_id = self._existing_direct_chat(conversations, participants, group_name, sender_guid)
+            if direct_id is not None:
+                chat_id = direct_id
+            elif sender_guid:
                 for existing_id, record in conversations.items():
                     if isinstance(record, dict) and record.get("sender_guid") == sender_guid:
                         chat_id = existing_id

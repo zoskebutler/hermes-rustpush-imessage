@@ -375,6 +375,50 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(attachment_id, self.runtime.transport["attachments"])
         self.assertEqual([name for name, _args in self.runtime.client.calls].count("send_delivery_receipt"), 1)
 
+    def _text(self, **overrides):
+        fields = dict(
+            uuid="m", sender="tel:+15550100999", participants=["tel:+15550100999", "mailto:owner@example.com"],
+            group_name=None, timestamp_ms=123, is_sms=False, text="hi", sender_guid="guid-a",
+        )
+        fields.update(overrides)
+        return SimpleNamespace(**fields)
+
+    async def test_direct_messages_with_a_new_guid_stay_in_one_chat(self):
+        self.runtime.own_handles = ["mailto:owner@example.com"]
+        first, _ = await self.runtime._register_message_conversation(self._text())
+        second, record = await self.runtime._register_message_conversation(self._text(sender_guid="guid-b"))
+        third, _ = await self.runtime._register_message_conversation(self._text(sender_guid=None))
+        self.assertEqual([second, third], [first, first])
+        self.assertEqual(record["sender_guid"], "guid-b")
+
+    async def test_already_split_direct_chat_settles_on_the_most_recent(self):
+        self.runtime.own_handles = ["mailto:owner@example.com"]
+        base = {"participants": ["tel:+15550100999"], "group_name": None, "is_sms": False}
+        old, main = "imessage:" + "0" * 32, "imessage:" + "f" * 32
+        self.runtime.transport["conversations"].update({
+            old: {**base, "sender_guid": "guid-old", "updated_ms": 1},
+            main: {**base, "sender_guid": "guid-main", "updated_ms": 2},
+        })
+        for guid in ("guid-old", "guid-main", "guid-new"):
+            chat_id, _ = await self.runtime._register_message_conversation(self._text(sender_guid=guid))
+            self.assertEqual(chat_id, main)
+
+    async def test_groups_and_other_people_never_merge_into_a_direct_chat(self):
+        self.runtime.own_handles = ["mailto:owner@example.com"]
+        reg = self.runtime._register_message_conversation
+        direct, _ = await reg(self._text())
+        trio = ["tel:+15550100999", "tel:+15550100888", "mailto:owner@example.com"]
+        group, _ = await reg(self._text(participants=trio, sender_guid="guid-group"))
+        named, _ = await reg(self._text(group_name="Trip", sender_guid="guid-named"))
+        other, _ = await reg(self._text(
+            sender="tel:+15550100888", participants=["tel:+15550100888", "mailto:owner@example.com"], sender_guid="guid-c"))
+        self.assertEqual(len({direct, group, named, other}), 4)
+        # A group event that lists only its sender must not land in the direct chat.
+        partial, _ = await reg(self._text(participants=["tel:+15550100999"], sender_guid="guid-group"))
+        self.assertEqual(partial, group)
+        bare, _ = await reg(self._text(participants=[], sender_guid="guid-unseen"))
+        self.assertNotEqual(bare, direct)
+
     async def test_typing_is_event_driven_but_not_replayed(self):
         message = SimpleNamespace(
             uuid="typing-1",
