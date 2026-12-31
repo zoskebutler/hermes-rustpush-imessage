@@ -38,6 +38,7 @@ from core import (
 TRANSPORT_FILE = "transport-state.enc"
 ACCOUNT_FILE = "account-state.enc"
 APS_FILE = "aps-state.enc"
+PRIMARY_CHATS_FILE = "primary-chats.json"
 TRANSPORT_SCHEMA = 1
 MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 MAX_SEEN_KEYS = 16_384
@@ -185,6 +186,7 @@ class RustPushRuntime:
         self._transport_lock = asyncio.Lock()
         self._materialized: Dict[str, Path] = {}
         self._callbacks: list[Any] = []
+        self.primary_chats = self._load_primary_chats()
 
     async def _discard_event(self, _event: Dict[str, Any]) -> None:
         return None
@@ -473,6 +475,43 @@ class RustPushRuntime:
             return False
         return normalized.lower() in {handle.lower() for handle in self.own_handles}
 
+    def _load_primary_chats(self) -> frozenset[str]:
+        """Chat IDs to keep when one person already has several direct chats.
+
+        Optional: a JSON list in the state directory. A missing or unreadable
+        file must never stop the bridge, so it just means no preference.
+        """
+        try:
+            values = json.loads((self.state_dir / PRIMARY_CHATS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return frozenset()
+        return frozenset(v for v in values if isinstance(v, str)) if isinstance(values, list) else frozenset()
+
+    def _existing_direct_chat(
+        self, conversations: Dict[str, Any], participants: list[str], group_name: Any, sender_guid: Any
+    ) -> Optional[str]:
+        """Return the known one-to-one chat with this person, if there is one.
+
+        Apple's sender GUID identifies a group, but one person's direct messages
+        can arrive with a different GUID, which used to split them into a second
+        chat. If earlier splits left several records, keep the one listed in
+        ``primary-chats.json``, else the most recent.
+        """
+        if len(participants) != 1 or group_name:
+            return None
+        matches = []
+        for existing_id, record in conversations.items():
+            if not isinstance(record, dict) or record.get("is_sms"):
+                continue
+            if len(record.get("participants") or []) != 1 or record.get("group_name"):
+                # The GUID belongs to a known group, so this is not a direct message.
+                if sender_guid and record.get("sender_guid") == sender_guid:
+                    return None
+                continue
+            if record["participants"] == participants:
+                matches.append((existing_id in self.primary_chats, int(record.get("updated_ms") or 0), existing_id))
+        return max(matches)[2] if matches else None
+
     async def _register_message_conversation(self, msg: Any) -> tuple[str, Dict[str, Any]]:
         sender = getattr(msg, "sender", None)
         raw_participants = getattr(msg, "participants", []) or []
@@ -493,7 +532,12 @@ class RustPushRuntime:
         async with self._transport_lock:
             conversations = self.transport["conversations"]
             chat_id = proposed
-            if sender_guid:
+            direct_id = None
+            if raw_participants and not is_sms:
+                direct_id = self._existing_direct_chat(conversations, participants, group_name, sender_guid)
+            if direct_id is not None:
+                chat_id = direct_id
+            elif sender_guid:
                 for existing_id, record in conversations.items():
                     if isinstance(record, dict) and record.get("sender_guid") == sender_guid:
                         chat_id = existing_id
