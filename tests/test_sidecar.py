@@ -403,6 +403,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             chat_id, _ = await self.runtime._register_message_conversation(self._text(sender_guid=guid))
             self.assertEqual(chat_id, main)
 
+    async def test_listed_primary_chat_wins_over_a_newer_split(self):
+        base = {"participants": ["tel:+15550000999"], "group_name": None, "is_sms": False}
+        main, stray = "imessage:" + "0" * 32, "imessage:" + "f" * 32
+        (self.root / "primary-chats.json").write_text(json.dumps([main]))
+        runtime = RustPushRuntime(FakeBinding(), self.root)
+        runtime.own_handles = ["mailto:owner@example.com"]
+        runtime.transport = runtime._empty_transport()
+        runtime.transport["conversations"].update({
+            main: {**base, "sender_guid": "guid-main", "updated_ms": 1},
+            stray: {**base, "sender_guid": "guid-stray", "updated_ms": 2},
+        })
+        people = ["tel:+15550000999", "mailto:owner@example.com"]
+        for guid in ("guid-stray", "guid-main", "guid-new", None):
+            chat_id, _ = await runtime._register_message_conversation(
+                self._text(sender="tel:+15550000999", participants=people, sender_guid=guid))
+            self.assertEqual(chat_id, main)
+
+    async def test_unusable_primary_chat_file_is_ignored(self):
+        for content in ("not json", "{}", "[1, null]"):
+            (self.root / "primary-chats.json").write_text(content)
+            self.assertEqual(RustPushRuntime(FakeBinding(), self.root).primary_chats, frozenset())
+
     async def test_groups_and_other_people_never_merge_into_a_direct_chat(self):
         self.runtime.own_handles = ["mailto:owner@example.com"]
         reg = self.runtime._register_message_conversation
